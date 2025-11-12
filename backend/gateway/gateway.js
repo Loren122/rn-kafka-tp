@@ -1,68 +1,48 @@
-// orchestrator.js
+const WebSocket = require('ws');
 const { Kafka } = require('kafkajs');
 
-const kafka = new Kafka({ clientId: 'orchestrator', brokers: ['localhost:9092'] });
-const consumer = kafka.consumer({ groupId: 'orchestrator-group' });
-const producer = kafka.producer();
+const kafka = new Kafka({ clientId: 'gateway', brokers: ['localhost:9092'] });
+const consumer = kafka.consumer({ groupId: 'gateway-group' });
+
+// Servidor WebSocket en puerto 3001
+const wss = new WebSocket.Server({ port: 3001 });
+
+const clients = new Map(); // transactionId → ws
+
+wss.on('connection', (ws) => {
+    ws.on('message', (msg) => {
+        try {
+            const { userId, transactionId } = JSON.parse(msg);
+            console.log(`Cliente suscripto: userId=${userId}, txn=${transactionId}`);
+            clients.set(transactionId, ws);
+        } catch (err) {
+            console.error('Error parsing mensaje del cliente:', err);
+        }
+    });
+
+    ws.on('close', () => {
+        for (const [txnId, client] of clients.entries()) {
+            if (client === ws) clients.delete(txnId);
+        }
+    });
+});
 
 const run = async () => {
     await consumer.connect();
-    await producer.connect();
-    await consumer.subscribe({ topic: 'txn.commands', fromBeginning: false });
+    await consumer.subscribe({ topic: 'txn.events', fromBeginning: false });
 
-    console.log('Orchestrator conectado y suscrito a txn.commands');
-
+    console.log('Gateway conectado a Kafka y escuchando txn.events');
     await consumer.run({
         eachMessage: async ({ message }) => {
-            let txn;
-            let transactionId;
-
-            try {
-                txn = JSON.parse(message.value.toString());
-                transactionId = message.key?.toString() || txn.transactionId;
-
-                console.log(`Procesando transacción ${transactionId}...`);
-
-                // Simulación antifraude: 20% chance de Reversed
-                const isFraud = Math.random() < 0.2;
-
-                const events = [
-                    { type: 'FundsReserved', payload: txn },
-                    { type: 'FraudChecked', payload: { ...txn, fraud: isFraud } },
-                    { type: isFraud ? 'Reversed' : 'Committed', payload: txn },
-                    { type: 'Notified', payload: txn },
-                ];
-
-                for (const event of events) {
-                    console.log(`Publicando evento: ${event.type} para ${transactionId}`);
-                    await producer.send({
-                        topic: 'txn.events',
-                        messages: [{ key: transactionId, value: JSON.stringify(event) }],
-                    });
-                    // delay de 300ms para la app RN
-                    await new Promise((r) => setTimeout(r, 300));
-                }
-
-                console.log(`Transacción ${transactionId} procesada completamente.`);
-
-            } catch (err) {
-                console.error(`Error procesando transacción ${transactionId || 'unknown'}:`, err);
-                try {
-                    await producer.send({
-                        topic: 'txn.dlq',
-                        messages: [{ key: transactionId || 'unknown', value: message.value }],
-                    });
-                    console.log(`Mensaje enviado a DLQ: ${transactionId || 'unknown'}`);
-                } catch (dlqErr) {
-                    console.error('Error enviando a DLQ:', dlqErr);
-                }
+            const key = message.key?.toString();
+            const event = JSON.parse(message.value.toString());
+            const ws = clients.get(key);
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify(event));
             }
         },
     });
 };
 
-run().catch((err) => {
-    console.error('Error crítico en orchestrator:', err);
-    process.exit(1);
-});
-
+run().catch(console.error);
+console.log('WebSocket Gateway escuchando en ws://localhost:3001');
